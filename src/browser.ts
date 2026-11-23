@@ -48,9 +48,9 @@ const ATTEMPTS = 3;
 const later = () => new Promise((r) => setTimeout(r, 5000 + Math.random() * 5000));
 
 /** A product page as the shop shows it to a first-time visitor, each try in a fresh window closed after. */
-export async function browserFetch(url: string): Promise<{ status: number; body: string }> {
+export async function browserFetch(url: string, attempts = ATTEMPTS): Promise<{ status: number; body: string }> {
   let last = { status: 403, body: '' };
-  for (let i = 0; i < ATTEMPTS; i++) {
+  for (let i = 0; i < attempts; i++) {
     if (i > 0) await later();
     const { page, close } = await newWindow();
     try {

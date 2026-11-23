@@ -75,7 +75,16 @@ export function readableHere(url: string): boolean {
 export const fileableHere = (url: string) => readableHere(url) || (atHome && BROWSER_HOSTS.includes(hostOf(url)));
 /** A browser shop's refusal seen from GitHub is not final: the home run tries the link again. */
 export const homeRetries = (url: string) => !atHome && BROWSER_HOSTS.includes(hostOf(url));
-/** Whether a listing is read by this run: once per shop cycle, and a refused page at every run (every 3 hours on
+// Shops whose followed pages GitHub's runners are refused every day while the owner's Mac reads them (12/11 to
+// 23/11/2026: Marionnaud 13 pages all HTTP 403, Parfumdo 54 pages all refused, 26 of the 45 minutes of the run):
+// read by the home run only. Their daily sweep (sweep.ts) stays on GitHub, which it reads.
+export const HOME_FOLLOWED_HOSTS = ['www.marionnaud.fr', 'www.parfumdo.com'];
+/** Whether this run reads the followed pages (pp_listing) of that shop. */
+export function followedHere(url: string): boolean {
+  if (HOME_FOLLOWED_HOSTS.includes(hostOf(url)) && !onEdge) return atHome;
+  return readableHere(url);
+}
+/** Whether a listing is read by this run: once per shop cycle, and a refused page at every run (every 6 hours on
  *  GitHub). The home run reads again every page GitHub's runners were refused, any shop: some refuse their
  *  addresses for hours and serve a home connection (Parfumdo, 05/11/2026: refused GitHub from 13:16 UTC, still at
  *  21:57, while it served the Mac; Notino and Marionnaud likewise). */
@@ -83,12 +92,12 @@ export function isDue(l: { url: string; status: string; last_checked_at: string 
   merchant: { active: boolean; frequency_hours: number } }, now: number): boolean {
   if (!l.merchant.active) return false;
   if (atHome && l.status === 'blocked') return true;
-  if (!readableHere(l.url)) return false;
+  if (!followedHere(l.url)) return false;
   return l.status === 'blocked' || !l.last_checked_at || now - Date.parse(l.last_checked_at) > (l.merchant.frequency_hours - 1) * 3600e3;
 }
 // a computed path, so that the Edge Function's bundler does not follow it
 interface BrowserModule {
-  browserFetch: Fetcher;
+  browserFetch: (url: string, attempts?: number) => Promise<{ status: number; body: string }>;
   browserText: (url: string) => Promise<{ status: number; text: string }>;
   closeBrowser: () => Promise<void>;
 }
@@ -96,6 +105,11 @@ const browserModule = () => import(['.', 'browser.ts'].join('/')) as Promise<Bro
 export const browserFetch: Fetcher = async (url) => (await browserModule()).browserFetch(url);
 export const browserText = async (url: string) => (await browserModule()).browserText(url);
 export const closeBrowser = async () => { if (canBrowse) await (await browserModule()).closeBrowser(); };
+
+/** One try only, the followed pages' reading: a refusal is not tried again in this run (the home run reads the
+ *  refused pages), so a refusing shop costs seconds, not 85 s a page (Marionnaud, 23/11/2026). */
+export const onceFetch: Fetcher = async (url) =>
+  needsBrowser(url) ? (await browserModule()).browserFetch(url, 1) : httpFetch(url);
 
 export const httpFetch: Fetcher = async (url) => {
   if (needsBrowser(url)) return browserFetch(url);
