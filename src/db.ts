@@ -29,7 +29,19 @@ async function send(method: string, path: string, body?: unknown, extra?: Record
   throw new Error('unreachable');
 }
 
+// Shadow run (the Hetzner server beside GitHub and the Mac, owner 28/11/2026): every write is appended to the file
+// SHADOW_OUT names and never sent; reads go to production. It runs with the public key, which may write nothing the
+// collector writes (row rules: anon may only add link requests), so production cannot change even through a bug here.
+const shadowOut = () => env('SHADOW_OUT');
+const READ_RPCS = ['rpc/pp_search'];
+
 async function call<T>(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<T> {
+  const out = shadowOut();
+  if (out && method !== 'GET' && !READ_RPCS.includes(path)) {
+    const { appendFileSync } = await import('node:fs');
+    appendFileSync(out, JSON.stringify({ at: new Date().toISOString(), method, path, body }) + '\n');
+    return (method === 'POST' ? (Array.isArray(body) ? body : [body]) : null) as T;
+  }
   const res = await send(method, path, body, extra);
   const text = await res.text();
   if (!res.ok) throw new Error(`${method} ${path}: HTTP ${res.status} ${text}`);
@@ -55,6 +67,11 @@ export const upsert = <T>(table: string, rows: unknown, onConflict: string) =>
   call<T[]>('POST', `${table}?on_conflict=${onConflict}`, rows, {
     Prefer: 'resolution=merge-duplicates,return=representation',
   });
+
+/** The same without the rows sent back: the sweep's batches (08/12/2026, less work for the database). */
+export const insertQuiet = (table: string, rows: unknown) => call<null>('POST', table, rows, { Prefer: 'return=minimal' });
+export const upsertQuiet = (table: string, rows: unknown, onConflict: string) =>
+  call<null>('POST', `${table}?on_conflict=${onConflict}`, rows, { Prefer: 'resolution=merge-duplicates,return=minimal' });
 
 export const update = (table: string, filter: string, patch: unknown) =>
   call<null>('PATCH', `${table}?${filter}`, patch, { Prefer: 'return=minimal' });

@@ -53,6 +53,8 @@ export const BROWSER_HOSTS = ['www.marionnaud.fr', 'www.notino.fr'];
 // Shops that refuse every server, GitHub's and Supabase's alike, and serve only a home connection: read by the
 // console Chrome on the owner's Mac, once a day (`run.ts home`, tools/home-collect.sh; owner's choice, 04/11/2026).
 export const HOME_HOSTS = ['www.yslbeauty.fr'];
+/** Their shops, whose indexed pages the home run prices too (sweep.ts): the public sweep is refused (26/11/2026). */
+export const HOME_MERCHANTS = ['yslbeauty'];
 export const atHome = !('Deno' in globalThis) && process.env.HOME_CHROME === '1';
 const hostOf = (url: string) => (URL.canParse(url) ? new URL(url).host : '');
 export const needsBrowser = (url: string) => BROWSER_HOSTS.includes(hostOf(url)) || HOME_HOSTS.includes(hostOf(url));
@@ -84,8 +86,8 @@ export function followedHere(url: string): boolean {
   if (HOME_FOLLOWED_HOSTS.includes(hostOf(url)) && !onEdge) return atHome;
   return readableHere(url);
 }
-/** Whether a listing is read by this run: once per shop cycle, and a refused page at every run (every 6 hours on
- *  GitHub). The home run reads again every page GitHub's runners were refused, any shop: some refuse their
+/** Whether a listing is read by this run: once per shop cycle, and a refused page at every run (once a day on
+ *  GitHub since 23/11/2026). The home run reads again every page GitHub's runners were refused, any shop: some refuse their
  *  addresses for hours and serve a home connection (Parfumdo, 05/11/2026: refused GitHub from 13:16 UTC, still at
  *  21:57, while it served the Mac; Notino and Marionnaud likewise). */
 export function isDue(l: { url: string; status: string; last_checked_at: string | null;

@@ -5,7 +5,7 @@
 // decision, 12/11/2026). What the shop could not price is noted on the index row and read again at its next turn.
 
 import { httpFetch, readableHere, shippingFor, type ShippingRule } from './collect.ts';
-import { insert, remove, select, update, upsert } from './db.ts';
+import { insertQuiet, remove, rpc, select, upsertQuiet } from './db.ts';
 import { examineLink, type LinkProduct } from './links.ts';
 import { robotsFor } from './requests.ts';
 
@@ -68,6 +68,17 @@ interface Shop { id: string; name: string; currency: string; shipping_rule: Ship
  *  three): part [k] of [n] takes the pages whose pp_index.shard (0 to 11, from the address) is k modulo n. */
 export interface Part { k: number; n: number }
 
+/** Up to this many pages are read before their rows are written, in one call per table (Supabase Disk IO warning,
+ *  08/12/2026: three to four commits per page read, about a million in all, each one a disk write). */
+export const PAGES_PER_WRITE = 20;
+
+type Before = { url: string; key: string; price: number; price_since: string | null };
+/** One pp_index row after its reading, written by pp_sweep_mark (0017): the picture only when the page gave one. */
+export type Mark = { url: string; priced_at: string; price_note: string | null; image: string | null };
+
+/** PostgREST `in` list of addresses, each one quoted (an address may hold a comma or a bracket). */
+export const inList = (urls: string[]) => encodeURIComponent(`(${urls.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',')})`);
+
 export async function sweep(merchant: string, budgetMin: number, part?: Part): Promise<void> {
   const end = Date.now() + budgetMin * 60e3;
   const [shop] = await select<Shop>(`pp_merchant?select=id,name,currency,shipping_rule&id=eq.${merchant}&active=is.true`);
@@ -76,49 +87,65 @@ export async function sweep(merchant: string, budgetMin: number, part?: Part): P
   const counts = { read: 0, priced: 0, offers: 0, changes: 0, refused: 0, other: 0 };
   const started = Date.now();
   const shards = part ? `&shard=in.(${Array.from({ length: 12 }, (_, i) => i).filter((i) => i % part.n === part.k).join(',')})` : '';
-  while (Date.now() < end) {
-    // pages never read or read more than 20 hours ago: two runs a day, each page at most once a day
-    const due = new Date(Date.now() - 20 * 3600e3).toISOString();
-    const rows = (await select<{ url: string }>(`pp_index?select=url&merchant_id=eq.${merchant}&hidden=is.false${shards}` +
-      `&or=(priced_at.is.null,priced_at.lt.${due})&order=priced_at.asc.nullsfirst,url.asc&limit=100`))
-      .filter((r) => !seenThisRun.has(r.url));
-    if (rows.length === 0) break;
-    for (const { url } of rows) {
-      if (Date.now() >= end) break;
-      if (!readableHere(url)) { console.log(`${merchant}: not readable from this runner, stopped`); return report(); }
-      seenThisRun.add(url);
-      const robots = await robotsFor(url);
-      const r = await examineLink(url, robots, httpFetch).catch((e) => ({ ok: false as const, reason: `error ${(e as Error).message}` }));
-      const now = new Date().toISOString();
-      counts.read++;
-      if (r.ok) {
-        const offers = offersOf(r.products, shop.currency, shop.shipping_rule);
-        const before = await select<{ key: string; price: number; price_since: string | null }>(
-          `pp_ref_offer?select=key,price,price_since&url=eq.${encodeURIComponent(url)}`);
-        const changes = changesOf(before, offers);
-        if (changes.length) await insert('pp_ref_change', changes.map((c) => ({ url, ...c, at: now })));
-        if (offers.length) await upsert('pp_ref_offer', rowsOf(url, merchant, before, offers, now), 'url,key');
-        const gone = before.filter((b) => !offers.some((o) => o.key === b.key)).map((b) => b.key);
-        for (const key of gone) await remove('pp_ref_offer', `url=eq.${encodeURIComponent(url)}&key=eq.${encodeURIComponent(key)}`);
-        // the bottle's picture too, shown behind the perfume in the app's search (1.2.12)
-        await update('pp_index', `url=eq.${encodeURIComponent(url)}`, { priced_at: now, price_note: offers.length ? null : 'no perfume size',
-          ...(r.image ? { image: r.image } : {}) });
-        refusedInARow = 0;
-        if (offers.length) counts.priced++;
-        counts.offers += offers.length;
-        counts.changes += changes.length;
-      } else {
-        if (r.reason === 'blocked' || r.reason === 'robots') counts.refused++; else counts.other++;
-        refusedInARow = r.reason === 'blocked' ? refusedInARow + 1 : 0;
-        await update('pp_index', `url=eq.${encodeURIComponent(url)}`, { priced_at: now, price_note: r.reason });
-      }
-      if (counts.read % 100 === 0) report();
-      if (refusedInARow >= REFUSALS_IN_A_ROW) { console.log(`${merchant}: ${refusedInARow} pages refused in a row, left until the next run`); return report(); }
-      const delay = Math.max(2, robots.crawlDelaySeconds ?? 0);
-      await sleep(delay * 1000 + Math.random() * 500);
-    }
+  const out = { marks: [] as Mark[], offers: [] as ReturnType<typeof rowsOf>, changes: [] as Record<string, unknown>[] };
+  async function flush() {
+    if (out.changes.length) await insertQuiet('pp_ref_change', out.changes);
+    if (out.offers.length) await upsertQuiet('pp_ref_offer', out.offers, 'url,key');
+    if (out.marks.length) await rpc('pp_sweep_mark', { rows: out.marks });
+    out.marks = []; out.offers = []; out.changes = [];
   }
-  report();
+  try {
+    while (Date.now() < end) {
+      // pages never read or read more than 20 hours ago: two runs a day, each page at most once a day
+      const due = new Date(Date.now() - 20 * 3600e3).toISOString();
+      const rows = (await select<{ url: string }>(`pp_index?select=url&merchant_id=eq.${merchant}&hidden=is.false${shards}` +
+        `&or=(priced_at.is.null,priced_at.lt.${due})&order=priced_at.asc.nullsfirst,url.asc&limit=100`))
+        .filter((r) => !seenThisRun.has(r.url));
+      if (rows.length === 0) break;
+      for (let i = 0; i < rows.length && Date.now() < end; i += PAGES_PER_WRITE) {
+        const chunk = rows.slice(i, i + PAGES_PER_WRITE).map((r) => r.url);
+        // what is stored for these pages, read once for the chunk instead of once per page
+        const stored = await select<Before>(`pp_ref_offer?select=url,key,price,price_since&url=in.${inList(chunk)}`);
+        for (const url of chunk) {
+          if (Date.now() >= end) break;
+          if (!readableHere(url)) { console.log(`${merchant}: not readable from this runner, stopped`); return; }
+          seenThisRun.add(url);
+          const robots = await robotsFor(url);
+          const r = await examineLink(url, robots, httpFetch).catch((e) => ({ ok: false as const, reason: `error ${(e as Error).message}` }));
+          const now = new Date().toISOString();
+          counts.read++;
+          if (r.ok) {
+            const offers = offersOf(r.products, shop.currency, shop.shipping_rule);
+            const before = stored.filter((b) => b.url === url);
+            const changes = changesOf(before, offers);
+            out.changes.push(...changes.map((c) => ({ url, ...c, at: now })));
+            out.offers.push(...rowsOf(url, merchant, before, offers, now));
+            const gone = before.filter((b) => !offers.some((o) => o.key === b.key)).map((b) => b.key);
+            for (const key of gone) await remove('pp_ref_offer', `url=eq.${encodeURIComponent(url)}&key=eq.${encodeURIComponent(key)}`);
+            // the bottle's picture too, shown behind the perfume in the app's search (1.2.12)
+            out.marks.push({ url, priced_at: now, price_note: offers.length ? null : 'no perfume size', image: r.image ?? null });
+            refusedInARow = 0;
+            if (offers.length) counts.priced++;
+            counts.offers += offers.length;
+            counts.changes += changes.length;
+          } else {
+            if (r.reason === 'blocked' || r.reason === 'robots') counts.refused++; else counts.other++;
+            refusedInARow = r.reason === 'blocked' ? refusedInARow + 1 : 0;
+            out.marks.push({ url, priced_at: now, price_note: r.reason, image: null });
+          }
+          if (counts.read % 100 === 0) report();
+          if (refusedInARow >= REFUSALS_IN_A_ROW) { console.log(`${merchant}: ${refusedInARow} pages refused in a row, left until the next run`); return; }
+          const delay = Math.max(2, robots.crawlDelaySeconds ?? 0);
+          await sleep(delay * 1000 + Math.random() * 500);
+        }
+        await flush();
+      }
+    }
+  } finally {
+    // the pages read are always written, whatever stopped the reading
+    await flush();
+    report();
+  }
 
   function report() {
     const min = (Date.now() - started) / 60e3;
