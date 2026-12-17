@@ -77,6 +77,8 @@ export function readableHere(url: string): boolean {
 export const fileableHere = (url: string) => readableHere(url) || (atHome && BROWSER_HOSTS.includes(hostOf(url)));
 /** A browser shop's refusal seen from GitHub is not final: the home run tries the link again. */
 export const homeRetries = (url: string) => !atHome && BROWSER_HOSTS.includes(hostOf(url));
+/** Whether this run reads again a browser shop's page the public runners were refused: the home run only. */
+export const homeRetriesHere = (url: string) => atHome && BROWSER_HOSTS.includes(hostOf(url));
 // Shops whose followed pages GitHub's runners are refused every day while the owner's Mac reads them (12/11 to
 // 23/11/2026: Marionnaud 13 pages all HTTP 403, Parfumdo 54 pages all refused, 26 of the 45 minutes of the run):
 // read by the home run only. Their daily sweep (sweep.ts) stays on GitHub, which it reads.

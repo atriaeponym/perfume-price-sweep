@@ -4,7 +4,7 @@
 // Notino and Marionnaud are read with the runner's Chrome like their followed pages (collect.ts, BROWSER_HOSTS; the owner's
 // decision, 12/11/2026). What the shop could not price is noted on the index row and read again at its next turn.
 
-import { httpFetch, readableHere, shippingFor, type ShippingRule } from './collect.ts';
+import { homeRetriesHere, httpFetch, readableHere, shippingFor, type ShippingRule } from './collect.ts';
 import { insertQuiet, remove, rpc, select, upsertQuiet } from './db.ts';
 import { examineLink, type LinkProduct } from './links.ts';
 import { robotsFor } from './requests.ts';
@@ -79,7 +79,10 @@ export type Mark = { url: string; priced_at: string; price_note: string | null; 
 /** PostgREST `in` list of addresses, each one quoted (an address may hold a comma or a bracket). */
 export const inList = (urls: string[]) => encodeURIComponent(`(${urls.map((u) => `"${u.replace(/\\/g, '\\\\').replace(/"/g, '\\"')}"`).join(',')})`);
 
-export async function sweep(merchant: string, budgetMin: number, part?: Part): Promise<void> {
+/** [refusedOnly]: only the pages the public sweep's runners were refused (price_note « blocked »), whatever their
+ *  age, read by the home run in the owner's console Chrome (Marionnaud, refused to GitHub's runners from 10/12/2026
+ *  19:35 UTC and to the Hetzner server, « Access Denied », while it serves the Mac: owner's GO 09/12/2026). */
+export async function sweep(merchant: string, budgetMin: number, part?: Part, refusedOnly = false): Promise<void> {
   const end = Date.now() + budgetMin * 60e3;
   const [shop] = await select<Shop>(`pp_merchant?select=id,name,currency,shipping_rule&id=eq.${merchant}&active=is.true`);
   if (!shop) throw new Error(`no active shop ${merchant}`);
@@ -99,7 +102,7 @@ export async function sweep(merchant: string, budgetMin: number, part?: Part): P
       // pages never read or read more than 20 hours ago: two runs a day, each page at most once a day
       const due = new Date(Date.now() - 20 * 3600e3).toISOString();
       const rows = (await select<{ url: string }>(`pp_index?select=url&merchant_id=eq.${merchant}&hidden=is.false${shards}` +
-        `&or=(priced_at.is.null,priced_at.lt.${due})&order=priced_at.asc.nullsfirst,url.asc&limit=100`))
+        (refusedOnly ? '&price_note=eq.blocked' : `&or=(priced_at.is.null,priced_at.lt.${due})`) + '&order=priced_at.asc.nullsfirst,url.asc&limit=100'))
         .filter((r) => !seenThisRun.has(r.url));
       if (rows.length === 0) break;
       for (let i = 0; i < rows.length && Date.now() < end; i += PAGES_PER_WRITE) {
@@ -108,7 +111,7 @@ export async function sweep(merchant: string, budgetMin: number, part?: Part): P
         const stored = await select<Before>(`pp_ref_offer?select=url,key,price,price_since&url=in.${inList(chunk)}`);
         for (const url of chunk) {
           if (Date.now() >= end) break;
-          if (!readableHere(url)) { console.log(`${merchant}: not readable from this runner, stopped`); return; }
+          if (!(refusedOnly ? homeRetriesHere(url) : readableHere(url))) { console.log(`${merchant}: not readable from this runner, stopped`); return; }
           seenThisRun.add(url);
           const robots = await robotsFor(url);
           const r = await examineLink(url, robots, httpFetch).catch((e) => ({ ok: false as const, reason: `error ${(e as Error).message}` }));

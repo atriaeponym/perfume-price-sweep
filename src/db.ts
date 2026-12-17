@@ -12,15 +12,26 @@ function headers(extra: Record<string, string> = {}): Record<string, string> {
   return { apikey: key, Authorization: `Bearer ${key}`, 'Content-Type': 'application/json', ...extra };
 }
 
-// a dropped connection is tried again, twice, 5 then 20 s later (12/11/2026: one ECONNRESET stopped a 5-hour sweep)
-async function send(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<Response> {
-  for (const wait of [5_000, 20_000, 0]) {
+// a dropped connection or a server-side failure (HTTP 5xx: 16/12/2026, a Cloudflare 522 stopped a sweep job) is tried
+// again, twice, 5 then 20 s later (12/11/2026: one ECONNRESET stopped a 5-hour sweep). A 5xx may come after the server
+// did the work, so it is retried only for calls that give the same result twice: reads, upserts, updates, deletes.
+export const idempotent = (method: string, path: string) =>
+  method === 'GET' || method === 'PATCH' || method === 'DELETE' || path.includes('on_conflict=') || path === 'rpc/pp_search';
+export const retry = { waits: [5_000, 20_000, 0] }; // shortened by the tests
+export async function send(method: string, path: string, body?: unknown, extra?: Record<string, string>): Promise<Response> {
+  for (const wait of retry.waits) {
     try {
-      return await fetch(`${env('SUPABASE_URL')}/rest/v1/${path}`, {
+      const res = await fetch(`${env('SUPABASE_URL')}/rest/v1/${path}`, {
         method,
         headers: headers(extra),
         body: body === undefined ? undefined : JSON.stringify(body),
       });
+      if (res.status >= 500 && wait && idempotent(method, path)) {
+        await res.body?.cancel();
+        await new Promise((r) => setTimeout(r, wait));
+        continue;
+      }
+      return res;
     } catch (e) {
       if (!wait) throw e;
       await new Promise((r) => setTimeout(r, wait));
